@@ -1,0 +1,36 @@
+{
+  "name": "mot-carline-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.1",
+    "@mantine/core": "^9.9.0",
+    "@mantine/hooks": "^9.9.0",
+    "@mantine/modals": "^9.9.0",
+    "@mantine/notifications": "^9.9.0",
+    "@tabler/icons-react": "^3.56.0",
+    "firebase": "^13.4.0",
+    "framer-motion": "^15.0.1",
+    "html5-qrcode": "^2.3.9",
+    "qrcode": "^1.5.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "postcss": "^8.5.34",
+    "postcss-preset-mantine": "^1.18.0",
+    "postcss-simple-vars": "^7.0.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vite-plugin-pwa": "^2.0.0"
+  }
+}

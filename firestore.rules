@@ -1,0 +1,324 @@
+rules_version = '2';
+
+// MOT Carline — Firestore security rules
+//
+// Who can do what (everything not listed is denied):
+//
+// | Path                         | admin            | office          | gym                     | scanner                 |
+// |------------------------------|------------------|-----------------|-------------------------|-------------------------|
+// | schools/{s}                  | read/write       | read            | read                    | read                    |
+// | staff/{uid}                  | read/edit others | read own        | read own                | read own                |
+// | staffInvites/{email}         | read/write       | -               | -                       | -                       |
+// | families, students           | read/write       | read            | read                    | read                    |
+// | tags/{code}, carNumbers/{n}  | read/write       | get one         | get one                 | get one                 |
+// | days/{date}                  | read, set status | read            | read                    | read                    |
+// | days/../queue/{familyId}     | all              | read            | read, called<->walking, | read, create "called",  |
+// |                              |                  |                 |   -> picked_up          |   -> picked_up          |
+// | days/../pickups/{studentId}  | read, confirm    | read            | read, confirm           | read, confirm           |
+// | days/../changes/{id}         | read, create     | read, create    | read                    | read                    |
+// | logs/{date}                  | read             | -               | -                       | -                       |
+//
+// Server-only (Cloud Functions with the Admin SDK, which bypasses these rules):
+// creating staff/{uid}, days/{date}, pickups, logs; applying changes to pickups.
+//
+// Design notes:
+// - Role comes from the staff/{uid} document, NOT from token claims, so disabling a
+//   staff member or changing a role takes effect on their very next request.
+// - Every audit field (scannedBy, confirmedBy, requestedBy, ...) must equal the caller,
+//   and every timestamp must equal request.time (serverTimestamp()), so they can't be faked.
+// - Status changes are one-way state machines checked here, so a double tap or a
+//   replayed offline write is rejected by the server, not just by the UI.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- identity & roles ----------
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function staffPath(schoolId) {
+      return /databases/$(database)/documents/schools/$(schoolId)/staff/$(request.auth.uid);
+    }
+
+    // get() results are cached per request, so calling this several times costs one read.
+    function isStaff(schoolId) {
+      return signedIn()
+        && exists(staffPath(schoolId))
+        && get(staffPath(schoolId)).data.status == 'active';
+    }
+
+    function hasRole(schoolId, roles) {
+      return isStaff(schoolId) && get(staffPath(schoolId)).data.role in roles;
+    }
+
+    function isAdmin(schoolId) {
+      return hasRole(schoolId, ['admin']);
+    }
+
+    // ---------- small helpers ----------
+
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function isShortString(v, maxLen) {
+      return v is string && v.size() >= 1 && v.size() <= maxLen;
+    }
+
+    function familyPath(schoolId, familyId) {
+      return /databases/$(database)/documents/schools/$(schoolId)/families/$(familyId);
+    }
+
+    function studentPath(schoolId, studentId) {
+      return /databases/$(database)/documents/schools/$(schoolId)/students/$(studentId);
+    }
+
+    function queuePath(schoolId, date, familyId) {
+      return /databases/$(database)/documents/schools/$(schoolId)/days/$(date)/queue/$(familyId);
+    }
+
+    function day(schoolId, date) {
+      return get(/databases/$(database)/documents/schools/$(schoolId)/days/$(date)).data;
+    }
+
+    // Dismissal writes (scans, status, handoffs) are allowed while the day is open or
+    // locked (locked only blocks same-day changes). Nothing is written to a closed day.
+    function dismissalActive(schoolId, date) {
+      return day(schoolId, date).status in ['open', 'locked'];
+    }
+
+    // Same-day changes: the day must be open AND it must be before the cutoff time.
+    // The time check means changes still lock at 2:00 PM even if the scheduled
+    // "lock" function fails to run.
+    function changesOpen(schoolId, date) {
+      let d = day(schoolId, date);
+      return d.status == 'open' && request.time < d.cutoffAt;
+    }
+
+    // ---------- validators ----------
+
+    function validRole(r) {
+      return r in ['admin', 'office', 'gym', 'scanner'];
+    }
+
+    function validMode(m) {
+      return m in ['car', 'bus', 'walker', 'aftercare'];
+    }
+
+    function validFamily(d) {
+      return d.keys().hasOnly(['carNumber', 'tagCode', 'guardians', 'studentIds'])
+        && d.keys().hasAll(['carNumber', 'tagCode', 'guardians', 'studentIds'])
+        && d.carNumber is int && d.carNumber >= 1 && d.carNumber <= 100
+        && d.tagCode is string && d.tagCode.matches('^[A-Z]{2,6}-[0-9]{1,3}-[A-Za-z0-9]{4,16}$')
+        && d.guardians is list && d.guardians.size() <= 6
+        && d.studentIds is list && d.studentIds.size() <= 12;
+    }
+
+    function validStudent(d) {
+      return d.keys().hasOnly(['name', 'grade', 'homeroom', 'photoPath', 'familyId', 'defaultMode'])
+        && d.keys().hasAll(['name', 'grade', 'homeroom', 'familyId', 'defaultMode'])
+        && isShortString(d.name, 100)
+        && d.grade in ['K', '1', '2', '3', '4', '5', '6', '7', '8']
+        && isShortString(d.homeroom, 40)
+        && isShortString(d.familyId, 64)
+        && validMode(d.defaultMode)
+        && (!('photoPath' in d) || isShortString(d.photoPath, 200));
+    }
+
+    // ---------- school ----------
+
+    match /schools/{schoolId} {
+      allow read: if isStaff(schoolId);
+      allow create, update: if isAdmin(schoolId)
+        && request.resource.data.keys().hasOnly(['name', 'timezone', 'cutoff', 'keepHistory'])
+        && (!('keepHistory' in request.resource.data) || request.resource.data.keepHistory is bool);
+
+      // ---------- staff & invites ----------
+
+      match /staff/{uid} {
+        // Anyone signed in may read their OWN record (so the app can show their role,
+        // or "your access is disabled"). Admins may read everyone.
+        allow get: if signedIn() && request.auth.uid == uid;
+        allow read: if isAdmin(schoolId);
+        // Created only by the onboarding function from an invite.
+        allow create: if false;
+        // Admins can change another person's role/status/name, never their own
+        // (prevents an admin from accidentally locking everyone out).
+        allow update: if isAdmin(schoolId)
+          && uid != request.auth.uid
+          && onlyChanges(['role', 'status', 'name'])
+          && validRole(request.resource.data.role)
+          && request.resource.data.status in ['active', 'disabled']
+          && isShortString(request.resource.data.name, 100);
+        allow delete: if isAdmin(schoolId) && uid != request.auth.uid;
+      }
+
+      // Doc ID is the lowercase school email. The onboarding function consumes
+      // (deletes) the invite the first time that person signs in.
+      match /staffInvites/{email} {
+        allow read, delete: if isAdmin(schoolId);
+        allow create, update: if isAdmin(schoolId)
+          && email == email.lower()
+          && request.resource.data.keys().hasOnly(['role', 'name', 'invitedBy', 'createdAt'])
+          && validRole(request.resource.data.role)
+          && isShortString(request.resource.data.name, 100)
+          && request.resource.data.invitedBy == request.auth.uid
+          && request.resource.data.createdAt == request.time;
+      }
+
+      // ---------- roster (admin-edited, everyone on staff reads) ----------
+
+      match /families/{familyId} {
+        allow read: if isStaff(schoolId);
+        allow create, update: if isAdmin(schoolId) && validFamily(request.resource.data);
+        allow delete: if isAdmin(schoolId);
+      }
+
+      match /students/{studentId} {
+        allow read: if isStaff(schoolId);
+        allow create, update: if isAdmin(schoolId) && validStudent(request.resource.data);
+        allow delete: if isAdmin(schoolId);
+      }
+
+      // Lookup docs: tagCode -> family, carNumber -> family. Using the value as the
+      // doc ID gives an instant get() at scan time with no query or index.
+      // Staff can fetch ONE by exact ID; only admins can list them all.
+      match /tags/{tagCode} {
+        allow get: if isStaff(schoolId);
+        allow list: if isAdmin(schoolId);
+        allow create, update: if isAdmin(schoolId)
+          && request.resource.data.keys().hasOnly(['familyId', 'carNumber'])
+          && isShortString(request.resource.data.familyId, 64)
+          && request.resource.data.carNumber is int;
+        allow delete: if isAdmin(schoolId);
+      }
+
+      match /carNumbers/{carNumber} {
+        allow get: if isStaff(schoolId);
+        allow list: if isAdmin(schoolId);
+        allow create, update: if isAdmin(schoolId)
+          && request.resource.data.keys().hasOnly(['familyId'])
+          && isShortString(request.resource.data.familyId, 64);
+        allow delete: if isAdmin(schoolId);
+      }
+
+      // ---------- daily data ----------
+
+      match /days/{date} {
+        allow read: if isStaff(schoolId);
+        // Created/locked/closed by scheduled functions. An admin can override manually
+        // (e.g. lock early, or reopen with a new cutoffAt) if a function misbehaves.
+        allow update: if isAdmin(schoolId)
+          && onlyChanges(['status', 'cutoffAt'])
+          && request.resource.data.status in ['open', 'locked', 'closed']
+          && request.resource.data.cutoffAt is timestamp;
+
+        // Doc ID = familyId, so a family can be in the queue only once per day.
+        // A second scan of the same car is a "create" on an existing doc and is
+        // rejected: that is what makes scanning idempotent.
+        match /queue/{familyId} {
+          allow read: if isStaff(schoolId);
+
+          allow create: if hasRole(schoolId, ['scanner', 'admin'])
+            && dismissalActive(schoolId, date)
+            && validNewQueueEntry(schoolId, familyId);
+
+          allow update: if dismissalActive(schoolId, date) && validQueueTransition(schoolId);
+
+          allow delete: if isAdmin(schoolId);
+        }
+
+        match /pickups/{studentId} {
+          allow read: if isStaff(schoolId);
+          // Server creates one per student each morning.
+          allow create, delete: if false;
+          // Handoff confirm: pending -> picked_up, exactly once, only for a car rider
+          // whose planned car is actually in today's queue.
+          allow update: if hasRole(schoolId, ['gym', 'scanner', 'admin'])
+            && dismissalActive(schoolId, date)
+            && resource.data.mode == 'car'
+            && resource.data.status == 'pending'
+            && request.resource.data.status == 'picked_up'
+            && onlyChanges(['status', 'confirmedAt', 'confirmedBy'])
+            && request.resource.data.confirmedBy == request.auth.uid
+            && request.resource.data.confirmedAt == request.time
+            && exists(queuePath(schoolId, date, resource.data.plannedFamilyId));
+
+          // Late pickup after the 4 PM close-out: an admin can record that a child
+          // flagged "not picked up" was collected, marked late:true for the log.
+          allow update: if isAdmin(schoolId)
+            && day(schoolId, date).status == 'closed'
+            && resource.data.status == 'not_picked_up'
+            && request.resource.data.status == 'picked_up'
+            && request.resource.data.late == true
+            && onlyChanges(['status', 'confirmedAt', 'confirmedBy', 'late'])
+            && request.resource.data.confirmedBy == request.auth.uid
+            && request.resource.data.confirmedAt == request.time;
+        }
+
+        // Append-only audit trail. A function applies each change to pickups.
+        match /changes/{changeId} {
+          allow read: if isStaff(schoolId);
+          allow create: if hasRole(schoolId, ['office', 'admin'])
+            && changesOpen(schoolId, date)
+            && validChange(schoolId, request.resource.data);
+          allow update, delete: if false;
+        }
+      }
+
+      match /logs/{date} {
+        allow read: if isAdmin(schoolId);
+        allow write: if false;
+      }
+    }
+
+    // ---------- day-level validators (need schoolId) ----------
+
+    function validNewQueueEntry(schoolId, familyId) {
+      let d = request.resource.data;
+      let fam = get(familyPath(schoolId, familyId)).data;
+      return d.keys().hasOnly(['familyId', 'carNumber', 'scannedAt', 'scannedBy', 'status', 'source'])
+        && d.keys().hasAll(['familyId', 'carNumber', 'scannedAt', 'scannedBy', 'status', 'source'])
+        && d.familyId == familyId
+        && d.carNumber == fam.carNumber
+        && d.status == 'called'
+        && d.scannedBy == request.auth.uid
+        && d.scannedAt == request.time
+        && d.source in ['qr', 'manual'];
+    }
+
+    // called -> walking        gym, admin
+    // walking -> called        gym, admin (undo a mis-tap)
+    // called|walking -> picked_up  gym, scanner, admin
+    // picked_up is final (an admin can delete the entry to fix a mistake).
+    function validQueueTransition(schoolId) {
+      let from = resource.data.status;
+      let to = request.resource.data.status;
+      return onlyChanges(['status', 'statusUpdatedAt', 'statusUpdatedBy'])
+        && request.resource.data.statusUpdatedBy == request.auth.uid
+        && request.resource.data.statusUpdatedAt == request.time
+        && (
+          (from == 'called' && to == 'walking' && hasRole(schoolId, ['gym', 'admin']))
+          || (from == 'walking' && to == 'called' && hasRole(schoolId, ['gym', 'admin']))
+          || (from in ['called', 'walking'] && to == 'picked_up' && hasRole(schoolId, ['gym', 'scanner', 'admin']))
+        );
+    }
+
+    function validChange(schoolId, d) {
+      return d.keys().hasOnly(['studentId', 'newMode', 'newFamilyId', 'note', 'requestedBy', 'createdAt'])
+        && d.keys().hasAll(['studentId', 'newMode', 'requestedBy', 'createdAt'])
+        && isShortString(d.studentId, 64)
+        && exists(studentPath(schoolId, d.studentId))
+        && validMode(d.newMode)
+        // Going home by car requires naming which family's car; other modes must not.
+        && (d.newMode == 'car'
+              ? (isShortString(d.newFamilyId, 64) && exists(familyPath(schoolId, d.newFamilyId)))
+              : !('newFamilyId' in d))
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.requestedBy == request.auth.uid
+        && d.createdAt == request.time;
+    }
+  }
+}

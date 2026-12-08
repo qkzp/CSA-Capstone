@@ -1,0 +1,15 @@
+{
+  "firestore": { "rules": "firestore.rules", "indexes": "firestore.indexes.json" },
+  "storage": { "rules": "storage.rules" },
+  "functions": [{ "source": "functions", "codebase": "default", "runtime": "nodejs22" }],
+  "emulators": {
+    "singleProjectMode": true,
+    "hub": { "port": 14400 },
+    "logging": { "port": 14500 },
+    "auth": { "port": 19099 },
+    "functions": { "port": 15001 },
+    "firestore": { "port": 18080, "websocketPort": 19150 },
+    "storage": { "port": 19199 },
+    "ui": { "enabled": false }
+  }
+}

@@ -1,0 +1,13 @@
+node_modules/
+dist/
+functions/lib/
+*.local
+!web/.env.production.example
+.env.local
+firebase-debug*.log
+firestore-debug.log
+ui-debug.log
+emulator-data/
+# Never commit real rosters or photos
+data/
+*.csv

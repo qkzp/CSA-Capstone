@@ -1,0 +1,22 @@
+{
+  "name": "mot-carline",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "install:all": "npm install && npm --prefix functions install && npm --prefix web install",
+    "build:functions": "npm --prefix functions run build",
+    "emulators": "npm run build:functions && firebase emulators:start",
+    "seed": "node scripts/seed-emulator.mjs",
+    "test:rules": "firebase emulators:exec --config firebase.test.json --only firestore,storage \"vitest run tests/rules tests/web\"",
+    "test:functions": "firebase emulators:exec --config firebase.test.json --only firestore,storage \"npm --prefix functions test\"",
+    "test": "npm run test:rules && npm run test:functions && npm run test:e2e",
+    "test:e2e": "npm run build:functions && firebase emulators:exec --config firebase.test.json --only auth,functions,firestore,storage \"vitest run tests/e2e\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.4.0",
+    "firebase-admin": "^14.5.1",
+    "firebase-tools": "^15.38.1",
+    "vitest": "^5.1.2"
+  }
+}
