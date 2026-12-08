@@ -9,5 +9,5 @@ firestore-debug.log
 ui-debug.log
 emulator-data/
 # Never commit real rosters or photos
-data/
+/data/
 *.csv
